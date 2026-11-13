@@ -294,6 +294,93 @@ test("first-order-only coupon: works once, then rejected; guests rejected", asyn
 });
 
 // ---------------------------------------------------------------------------
+// 2b. Public pricing preview (checkout live coupon display)
+// ---------------------------------------------------------------------------
+test("preview: valid coupon returns discount without creating or consuming anything", async () => {
+  await setCheckoutSettings(admin.token, SETTINGS);
+  const product = await seedProduct({ price: 300, stock: 100 });
+  const coupon = await seedCoupon({
+    type: "percent",
+    value: 20,
+    maxDiscountAmount: 100,
+    minOrderAmount: 500,
+  });
+  const beforeOrders = await Order.countDocuments({});
+
+  const res = await api("POST", "/api/orders/preview", {
+    body: {
+      items: [{ productId: product._id, qty: 2 }],
+      couponCode: coupon.code.toLowerCase(),
+    },
+  });
+
+  assert.equal(res.status, 200);
+  assert.equal(res.body.success, true);
+  assert.equal(res.body.data.subtotal, 600);
+  assert.equal(res.body.data.discount, 100);
+  assert.equal(res.body.data.shipping, 0);
+  assert.equal(res.body.data.tax, 50);
+  assert.equal(res.body.data.total, 550);
+  assert.equal(res.body.data.coupon.code, coupon.code);
+  assert.equal(res.body.data.coupon.amount, 100);
+
+  assert.equal(await Order.countDocuments({}), beforeOrders);
+  const fresh = await Coupon.findById(coupon._id);
+  assert.equal(fresh.usedCount, 0);
+  const p = await Product.findById(product._id);
+  assert.equal(p.stock, 100);
+});
+
+test("preview: invalid coupon and account-only coupons are rejected", async () => {
+  await setCheckoutSettings(admin.token, SETTINGS);
+  const product = await seedProduct({ price: 300, stock: 100 });
+  const accountOnly = await seedCoupon({ type: "fixed", value: 10, perUserLimit: 1 });
+  const items = [{ productId: product._id, qty: 1 }];
+
+  const unknown = await api("POST", "/api/orders/preview", {
+    body: { items, couponCode: "NOSUCHCODE" },
+  });
+  assert.equal(unknown.status, 400);
+  assert.match(unknown.body.message, /invalid or unknown/i);
+
+  const guest = await api("POST", "/api/orders/preview", {
+    body: { items, couponCode: accountOnly.code },
+  });
+  assert.equal(guest.status, 400);
+  assert.match(guest.body.message, /account/i);
+
+  const noCoupon = await api("POST", "/api/orders/preview", { body: { items } });
+  assert.equal(noCoupon.status, 200);
+  assert.equal(noCoupon.body.data.discount, 0);
+  assert.equal(noCoupon.body.data.coupon, null);
+});
+
+test("preview: signed-in customer gets the same coupon pricing as checkout", async () => {
+  await setCheckoutSettings(admin.token, SETTINGS);
+  const { user, token } = await seedUser();
+  const product = await seedProduct({ price: 300, stock: 100 });
+  const coupon = await seedCoupon({ type: "fixed", value: 100 });
+  await seedCart(user._id, [{ productId: product._id, qty: 2 }]);
+
+  const preview = await api("POST", "/api/orders/preview", {
+    token,
+    body: {
+      items: [{ productId: product._id, qty: 2 }],
+      couponCode: coupon.code,
+    },
+  });
+  assert.equal(preview.status, 200);
+  assert.equal(preview.body.data.total, 550); // 600 - 100 + 0 shipping + 50 tax
+
+  const checkout = await api("POST", "/api/orders/checkout", {
+    token,
+    body: { shippingAddress: validAddress(), couponCode: coupon.code },
+  });
+  assert.equal(checkout.status, 201);
+  assert.equal(checkout.body.data.total, preview.body.data.total);
+});
+
+// ---------------------------------------------------------------------------
 // 3. Guest direct order path (preserved behavior)
 // ---------------------------------------------------------------------------
 test("guest direct order: settings at zero keep legacy total = subtotal; client totals ignored", async () => {

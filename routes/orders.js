@@ -990,6 +990,103 @@ router.post("/checkout", authRequired, async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
+// POST /api/orders/preview - public coupon/pricing preview (no order created)
+// ---------------------------------------------------------------------------
+// Powers the checkout page's live coupon display. Items are priced from the
+// database exactly like checkout, but nothing is reserved, charged or consumed.
+const previewLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 40,
+  standardHeaders: true,
+  legacyHeaders: false,
+  handler: (req, res) => {
+    res.status(429).json({
+      success: false,
+      message: "Too many coupon checks, please wait a moment.",
+    });
+  },
+});
+
+router.post("/preview", previewLimiter, optionalAuth, async (req, res) => {
+  const body = req.body || {};
+  const normalizedResult = normalizeItems(body.items);
+  if (normalizedResult.error) {
+    return res.status(400).json({ success: false, message: normalizedResult.error });
+  }
+  const normalized = normalizedResult.items;
+
+  const extracted = extractCouponCode(req);
+  if (extracted.error) {
+    return res.status(400).json({ success: false, message: extracted.error });
+  }
+
+  let orderUserId = null;
+  if (req.user && req.user.sub) {
+    const tokenUser = await User.findById(req.user.sub).select("_id");
+    if (!tokenUser) {
+      return res.status(401).json({ success: false, message: "User account not found" });
+    }
+    orderUserId = tokenUser._id;
+  }
+
+  try {
+    const settings = await getCheckoutSettings();
+    const estimate = await estimateSubtotal(normalized);
+    if (estimate.missing) {
+      return res.status(404).json({
+        success: false,
+        message: "Some items in your bag are no longer available.",
+      });
+    }
+
+    let couponDoc = null;
+    if (extracted.code) {
+      const couponResult = await resolveCoupon(
+        extracted.code,
+        estimate.subtotal,
+        orderUserId
+      );
+      if (respondCouponError(res, couponResult)) {
+        return;
+      }
+      couponDoc = couponResult.coupon;
+      if (
+        couponDoc &&
+        couponDoc.usageLimit !== null &&
+        couponDoc.usedCount >= couponDoc.usageLimit
+      ) {
+        return res.status(409).json({
+          success: false,
+          message: "This coupon has reached its total usage limit",
+        });
+      }
+    }
+
+    const pricing = computePricing({
+      subtotal: estimate.subtotal,
+      couponDoc,
+      settings,
+    });
+
+    return res.json({
+      success: true,
+      data: {
+        subtotal: pricing.subtotal,
+        discount: pricing.discount,
+        shipping: pricing.shipping,
+        shippingFree: pricing.shippingFree,
+        taxRatePercent: pricing.taxRatePercent,
+        tax: pricing.tax,
+        total: pricing.total,
+        coupon: pricing.couponSnapshot,
+      },
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: "Failed to preview pricing" });
+  }
+});
+
+// ---------------------------------------------------------------------------
 // POST /api/orders/lookup - secure guest order lookup (order number + email)
 // ---------------------------------------------------------------------------
 const lookupLimiter = rateLimit({
