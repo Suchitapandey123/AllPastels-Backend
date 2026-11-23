@@ -4,9 +4,14 @@
   "description": "",
   "main": "server.js",
   "scripts": {
-    "dev": "nodemon server.js",
-    "start": "node server.js",
-    "test": "node --test --test-concurrency=1 test/checkout-pricing.test.js test/order-management.test.js test/order-notifications-payments.test.js test/auth-password-reset.test.js test/product-management.test.js"
+    "dev": "tsx watch server.ts",
+    "build": "tsc -p tsconfig.build.json",
+    "start": "tsx server.ts",
+    "start:dist": "node dist/server.js",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "test": "node --import tsx --test --test-concurrency=1 test/checkout-pricing.test.ts test/order-management.test.ts test/order-idempotency.test.ts test/order-notifications-payments.test.ts test/payments-core.test.ts test/auth-password-reset.test.ts test/product-management.test.ts test/coupons.test.ts test/env.test.ts test/traffsite-email.test.ts test/auth-tokens.test.ts test/middleware-security.test.ts test/image-sniff.test.ts test/auth-hardening.test.ts test/coupon-race.test.ts test/order-lookup-token.test.ts test/email-layout.test.ts test/contact.test.ts test/payments-razorpay.test.ts test/payments-stripe.test.ts test/notifications-config.test.ts test/notifications-new.test.ts test/whatsapp.test.ts test/user-model.test.ts test/auth-google.test.ts test/auth-otp.test.ts test/auth-account-contact.test.ts",
+    "migrate:user-indexes": "tsx scripts/migrate-user-indexes.ts"
   },
   "keywords": [],
   "author": "",
@@ -15,16 +20,28 @@
     "bcryptjs": "^3.0.3",
     "cloudinary": "^2.11.0",
     "cors": "^2.8.6",
-    "dotenv": "^18.0.6",
-    "express": "^5.2.1",
-    "express-rate-limit": "^8.7.1",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "express-rate-limit": "^8.7.5",
+    "google-auth-library": "^11.3.4",
+    "helmet": "^8.3.0",
     "jsonwebtoken": "^9.0.3",
-    "mongoose": "^9.11.1",
+    "libphonenumber-js": "^1.13.17",
+    "mongoose": "^9.12.3",
     "multer": "^2.5.0",
-    "nodemailer": "^10.1.0"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@eslint/js": "^9.39.5",
+    "@types/cors": "^2.8.19",
+    "@types/express": "^5.0.6",
+    "@types/jsonwebtoken": "^9.0.10",
+    "@types/multer": "^2.3.0",
+    "@types/node": "^20.19.43",
+    "eslint": "^9.39.5",
     "mongodb-memory-server": "^11.3.0",
-    "nodemon": "^3.1.14"
+    "tsx": "^4.23.15",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.73.0"
   }
 }
