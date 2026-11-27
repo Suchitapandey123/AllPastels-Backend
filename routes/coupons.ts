@@ -140,6 +140,53 @@ function validateCouponFields(body: unknown, mode: "create" | "update"): CouponV
   return { values };
 }
 
+// GET /api/coupons/active — public storefront feed of currently usable offers.
+// Only active, unexpired, non-exhausted coupons are exposed, and only the
+// fields needed for display. Checkout still re-validates every code, so this
+// list can never be used to bypass eligibility rules.
+const PUBLIC_ACTIVE_LIMIT = 50;
+
+router.get("/active", async (_req: Request, res: Response) => {
+  try {
+    const now = new Date();
+    const coupons = await Coupon.find({
+      isActive: true,
+      $or: [{ expiresAt: null }, { expiresAt: mongoose.trusted({ $gt: now }) }],
+    })
+      .sort({ createdAt: -1 })
+      .limit(PUBLIC_ACTIVE_LIMIT)
+      .select("code type value minOrderAmount maxDiscountAmount expiresAt usedCount usageLimit");
+
+    const data = coupons
+      .filter((coupon) => {
+        const c = coupon as { usageLimit: number | null; usedCount: number };
+        return c.usageLimit === null || c.usedCount < c.usageLimit;
+      })
+      .map((coupon) => {
+        const c = coupon as {
+          code: string;
+          type: string;
+          value: number;
+          minOrderAmount: number;
+          maxDiscountAmount: number | null;
+          expiresAt: Date | null;
+        };
+        return {
+          code: c.code,
+          type: c.type,
+          value: c.value,
+          minOrderAmount: c.minOrderAmount,
+          maxDiscountAmount: c.maxDiscountAmount,
+          expiresAt: c.expiresAt,
+        };
+      });
+
+    return res.json({ success: true, count: data.length, data });
+  } catch {
+    return res.status(500).json({ success: false, message: "Failed to load offers" });
+  }
+});
+
 router.get("/", requireAdmin, async (req: Request, res: Response) => {
   try {
     const pageRaw = req.query.page;

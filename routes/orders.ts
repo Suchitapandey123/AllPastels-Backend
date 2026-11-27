@@ -4,8 +4,10 @@ import crypto from "crypto";
 import mongoose from "mongoose";
 import type { ClientSession } from "mongoose";
 import Product = require("../models/Product");
+import StockMovement = require("../models/StockMovement");
 import OrderModule = require("../models/Order");
 import User = require("../models/User");
+import Address = require("../models/Address");
 import Cart = require("../models/Cart");
 import Coupon = require("../models/Coupon");
 import CouponRedemption = require("../models/CouponRedemption");
@@ -24,6 +26,10 @@ import { notifyOrderCreated, notifyOrderStatusChanged, notifyCancelledByCustomer
 import { enabledProviders, defaultProvider, toMinor } from "../services/payments/config";
 import { parseQueryInt } from "../utils/pagination";
 import { orderPreviewLimiter, orderLookupLimiter } from "../middleware/rateLimit";
+import {
+  validateShippingAddress,
+  addressToShippingAddress,
+} from "../utils/addressValidation";
 
 const Order = OrderModule;
 const { ORDER_STATUSES, PAYMENT_METHODS, PAYMENT_STATUSES } = OrderModule;
@@ -52,6 +58,20 @@ function ensureClaimCollections(): Promise<void> {
   return claimCollectionsReady;
 }
 
+// StockMovement rows are written inside order transactions. Pre-create the
+// collection (and its indexes) so the first order on an older MongoDB server
+// never tries to create a collection mid-transaction.
+let stockMovementsReady: Promise<void> | null = null;
+function ensureStockMovementsCollection(): Promise<void> {
+  if (!stockMovementsReady) {
+    stockMovementsReady = (async () => {
+      await StockMovement.createCollection().catch(() => {});
+      await StockMovement.init().catch(() => {});
+    })();
+  }
+  return stockMovementsReady;
+}
+
 function isTransactionNotSupportedError(err: unknown): boolean {
   const e = err as { message?: unknown; code?: unknown } | null;
   const msg = e && typeof e.message === "string" ? e.message : "";
@@ -65,56 +85,6 @@ function isTransactionNotSupportedError(err: unknown): boolean {
 // ---------------------------------------------------------------------------
 // Request validation helpers
 // ---------------------------------------------------------------------------
-const ADDRESS_RULES: Record<
-  string,
-  { required: boolean; max: number; pattern?: RegExp }
-> = {
-  fullName: { required: true, max: 100 },
-  line1: { required: true, max: 200 },
-  line2: { required: false, max: 200 },
-  city: { required: true, max: 100 },
-  state: { required: false, max: 100 },
-  postalCode: { required: true, max: 20, pattern: /^[A-Za-z0-9][A-Za-z0-9\- ]*$/ },
-  country: { required: true, max: 60 },
-  phone: { required: false, max: 20, pattern: /^[+]?[0-9()\- ]*$/ },
-};
-
-function validateShippingAddress(
-  address: unknown
-): { error: string } | { values: Record<string, string> } {
-  if (!address || typeof address !== "object" || Array.isArray(address)) {
-    return { error: "shippingAddress object is required" };
-  }
-  const obj = address as Record<string, unknown>;
-  for (const key of Object.keys(obj)) {
-    if (!ADDRESS_RULES[key]) {
-      return { error: `Unknown address field: ${key}` };
-    }
-  }
-  const values: Record<string, string> = {};
-  for (const [key, rule] of Object.entries(ADDRESS_RULES)) {
-    const raw = obj[key];
-    if (raw === undefined || raw === null || (typeof raw === "string" && raw.trim() === "")) {
-      if (rule.required) {
-        return { error: `${key} is required` };
-      }
-      continue;
-    }
-    if (typeof raw !== "string") {
-      return { error: `${key} must be a string` };
-    }
-    const trimmed = raw.trim();
-    if (trimmed.length > rule.max) {
-      return { error: `${key} must be at most ${rule.max} characters` };
-    }
-    if (rule.pattern && !rule.pattern.test(trimmed)) {
-      return { error: `Invalid ${key}` };
-    }
-    values[key] = trimmed;
-  }
-  return { values };
-}
-
 function isValidEmail(value: unknown): boolean {
   return (
     typeof value === "string" &&
@@ -171,6 +141,58 @@ function extractPaymentMethod(
     return { error: "paymentMethod must be 'cod' or 'online'" };
   }
   return { method: raw };
+}
+
+function extractShippingAddressId(
+  body: Record<string, unknown>
+): { id: string | null } | { error: string } {
+  const raw = body ? body.shippingAddressId : undefined;
+  if (raw === undefined || raw === null || raw === "") {
+    return { id: null };
+  }
+  if (typeof raw !== "string" || !mongoose.Types.ObjectId.isValid(raw)) {
+    return { error: "Invalid shippingAddressId" };
+  }
+  return { id: raw };
+}
+
+// Resolves the address used for an order. A saved address is loaded from the
+// database and copied into the order snapshot, so the client cannot tamper
+// with it and later edits to the address book never rewrite order history.
+async function resolveOrderAddress({
+  userId,
+  addressId,
+  bodyAddress,
+}: {
+  userId: unknown;
+  addressId: string | null;
+  bodyAddress: unknown;
+}): Promise<
+  | { address: Record<string, string>; addressId?: unknown }
+  | { address: null }
+  | { error: string; status: number }
+> {
+  if (addressId) {
+    if (!userId) {
+      return { error: "Sign in to use a saved address", status: 401 };
+    }
+    const saved = await Address.findOne({ _id: addressId, user: userId });
+    if (!saved) {
+      return { error: "Saved address not found", status: 404 };
+    }
+    return {
+      address: addressToShippingAddress(saved),
+      addressId: (saved as { _id: unknown })._id,
+    };
+  }
+  if (bodyAddress !== undefined) {
+    const validated = validateShippingAddress(bodyAddress);
+    if ("error" in validated) {
+      return { error: validated.error, status: 400 };
+    }
+    return { address: validated.values };
+  }
+  return { address: null };
 }
 
 // Imports a coupon only from its code string. Every other coupon property
@@ -326,6 +348,57 @@ async function resolveCustomer({
 // Order creation with atomic stock deduction
 // ---------------------------------------------------------------------------
 
+type StockChange = {
+  productId: unknown;
+  previousStock: number;
+  newStock: number;
+  qty: number;
+};
+
+function stockNumber(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? Math.floor(value)
+    : 0;
+}
+
+function orderMovement(change: StockChange, orderNumber: string, actorUserId: unknown) {
+  return {
+    product: change.productId,
+    type: "order" as const,
+    mode: null,
+    quantity: change.qty,
+    delta: change.newStock - change.previousStock,
+    previousStock: change.previousStock,
+    newStock: change.newStock,
+    reason: `Order ${orderNumber}`,
+    note: "",
+    reference: orderNumber,
+    by: actorUserId || null,
+  };
+}
+
+function cancellationMovement(
+  change: StockChange,
+  orderNumber: string,
+  targetStatus: string,
+  actorUserId: unknown
+) {
+  const label = targetStatus === "payment_failed" ? "payment failed" : targetStatus;
+  return {
+    product: change.productId,
+    type: "cancellation" as const,
+    mode: null,
+    quantity: change.qty,
+    delta: change.newStock - change.previousStock,
+    previousStock: change.previousStock,
+    newStock: change.newStock,
+    reason: `Order ${orderNumber} ${label}`,
+    note: "",
+    reference: orderNumber,
+    by: actorUserId || null,
+  };
+}
+
 async function createOrderWithStock(
   normalized: NormalizedItem[],
   orderUserId: unknown,
@@ -342,6 +415,7 @@ async function createOrderWithStock(
         };
 
   await ensureClaimCollections();
+  await ensureStockMovementsCollection();
 
   const consumeCouponOnce = async (session: ClientSession | null) => {
     if (!couponDoc) {
@@ -495,6 +569,7 @@ async function createOrderWithStock(
     let createdOrder: unknown = null;
     await (session as ClientSession).withTransaction(async () => {
       const orderItems: Array<Record<string, unknown>> = [];
+      const stockChanges: StockChange[] = [];
 
       for (const { productId, qty, size } of normalized) {
         const updated = await Product.findOneAndUpdate(
@@ -502,7 +577,7 @@ async function createOrderWithStock(
           { $inc: { stock: -qty } },
           { new: true, session }
         );
-        const u = updated as { _id: unknown; price: number } | null;
+        const u = updated as { _id: unknown; price: number; stock?: unknown } | null;
         if (!u) {
           const exists = await Product.findById(productId).session(session);
           const ex = exists as { isActive?: boolean } | null;
@@ -513,6 +588,13 @@ async function createOrderWithStock(
           const err = codedError(`Insufficient stock for product: ${productId}`, "INSUFFICIENT_STOCK");
           throw err;
         }
+        const newStock = stockNumber(u.stock);
+        stockChanges.push({
+          productId: u._id,
+          previousStock: newStock + qty,
+          newStock,
+          qty,
+        });
         orderItems.push({
           product: u._id,
           qty,
@@ -532,6 +614,12 @@ async function createOrderWithStock(
       const orderDoc = buildOrderDoc(orderNumber, orderItems, pricing as unknown as Record<string, unknown>);
       const orders = await Order.create([orderDoc], { session });
       createdOrder = Array.isArray(orders) ? orders[0] : orders;
+      if (stockChanges.length > 0) {
+        await StockMovement.insertMany(
+          stockChanges.map((change) => orderMovement(change, orderNumber, orderUserId)),
+          { session }
+        );
+      }
     });
     return createdOrder;
   };
@@ -539,6 +627,7 @@ async function createOrderWithStock(
   const attemptCompensating = async () => {
     const decremented: Array<{ productId: unknown; qty: number }> = [];
     const orderItems: Array<Record<string, unknown>> = [];
+    const stockChanges: StockChange[] = [];
     let couponConsumed = false;
     let userCouponClaimed = false;
     try {
@@ -548,7 +637,7 @@ async function createOrderWithStock(
           { $inc: { stock: -qty } },
           { new: true }
         );
-        const u = updated as { _id: unknown; price: number } | null;
+        const u = updated as { _id: unknown; price: number; stock?: unknown } | null;
         if (!u) {
           const exists = await Product.findById(productId);
           const ex = exists as { isActive?: boolean } | null;
@@ -559,6 +648,13 @@ async function createOrderWithStock(
           const err = codedError(`Insufficient stock for product: ${productId}`, "INSUFFICIENT_STOCK");
           throw err;
         }
+        const newStock = stockNumber(u.stock);
+        stockChanges.push({
+          productId: u._id,
+          previousStock: newStock + qty,
+          newStock,
+          qty,
+        });
         decremented.push({ productId, qty });
         orderItems.push({
           product: u._id,
@@ -577,6 +673,17 @@ async function createOrderWithStock(
       const orderNumber = await getNextOrderNumber(null);
       const orderDoc = buildOrderDoc(orderNumber, orderItems, pricing as unknown as Record<string, unknown>);
       const created = await Order.create(orderDoc);
+      if (stockChanges.length > 0) {
+        try {
+          await StockMovement.insertMany(
+            stockChanges.map((change) => orderMovement(change, orderNumber, orderUserId))
+          );
+        } catch {
+          // The order is already saved; a missing audit row must not roll it
+          // back. The fallback path only runs on servers without transactions.
+          void 0;
+        }
+      }
       return created;
     } catch (err) {
       for (const d of decremented) {
@@ -825,19 +932,36 @@ async function resolveAdmin(req: Request): Promise<unknown> {
   return user;
 }
 
-async function restoreOrderStock(orderItems: unknown, session: ClientSession | null): Promise<void> {
+async function restoreOrderStock(
+  orderItems: unknown,
+  session: ClientSession | null
+): Promise<StockChange[]> {
   const options = session ? { session } : {};
   const items = Array.isArray(orderItems) ? orderItems : [];
+  const changes: StockChange[] = [];
   for (const item of items) {
     const it = item as { product: unknown; qty: number };
     try {
-      await Product.findByIdAndUpdate(it.product, { $inc: { stock: it.qty } }, options);
+      const before = await Product.findByIdAndUpdate(
+        it.product,
+        { $inc: { stock: it.qty } },
+        { ...options, new: false }
+      );
+      if (!before) continue;
+      const previousStock = stockNumber((before as { stock?: unknown }).stock);
+      changes.push({
+        productId: before._id,
+        previousStock,
+        newStock: previousStock + it.qty,
+        qty: it.qty,
+      });
     } catch (err) {
       if (session) {
         throw err;
       }
     }
   }
+  return changes;
 }
 
 async function terminalStatusWithStockRestore(params: {
@@ -849,7 +973,14 @@ async function terminalStatusWithStockRestore(params: {
   note?: string;
 }): Promise<unknown> {
   const { order, allowedFrom, targetStatus, paymentStatus, actorUserId, note } = params;
-  const o = order as { _id: unknown; stockRestored?: boolean; items: unknown };
+  const o = order as {
+    _id: unknown;
+    stockRestored?: boolean;
+    items: unknown;
+    orderNumber?: string;
+  };
+
+  await ensureStockMovementsCollection();
 
   let session: ClientSession | null = null;
   try {
@@ -886,7 +1017,20 @@ async function terminalStatusWithStockRestore(params: {
       if (!u || alreadyRestored) {
         return;
       }
-      await restoreOrderStock(o.items, session);
+      const restored = await restoreOrderStock(o.items, session);
+      if (restored.length > 0) {
+        await StockMovement.insertMany(
+          restored.map((change) =>
+            cancellationMovement(
+              change,
+              o.orderNumber ?? "",
+              targetStatus,
+              actorUserId
+            )
+          ),
+          { session }
+        );
+      }
     });
     if (!updated) {
       const err = codedError("Order can no longer be updated in its current state", "CANCEL_CONFLICT");
@@ -902,7 +1046,25 @@ async function terminalStatusWithStockRestore(params: {
       throw err;
     }
     if (!alreadyRestored) {
-      await restoreOrderStock(o.items, null);
+      const restored = await restoreOrderStock(o.items, null);
+      if (restored.length > 0) {
+        try {
+          await StockMovement.insertMany(
+            restored.map((change) =>
+              cancellationMovement(
+                change,
+                o.orderNumber ?? "",
+                targetStatus,
+                actorUserId
+              )
+            )
+          );
+        } catch {
+          // Stock is already restored; the audit row is best-effort on
+          // servers without transaction support.
+          void 0;
+        }
+      }
     }
     return updated;
   };
@@ -1017,13 +1179,9 @@ router.post("/", optionalAuth, async (req: Request, res: Response) => {
     }
   }
 
-  let address: Record<string, string> | null = null;
-  if (body.shippingAddress !== undefined) {
-    const addr = validateShippingAddress(body.shippingAddress);
-    if ("error" in addr) {
-      return res.status(400).json({ success: false, message: addr.error });
-    }
-    address = addr.values;
+  const addressIdResult = extractShippingAddressId(body);
+  if ("error" in addressIdResult) {
+    return res.status(400).json({ success: false, message: addressIdResult.error });
   }
 
   let orderUserId: unknown = null;
@@ -1034,6 +1192,18 @@ router.post("/", optionalAuth, async (req: Request, res: Response) => {
     }
     orderUserId = (tokenUser as { _id: unknown })._id;
   }
+
+  const addressResult = await resolveOrderAddress({
+    userId: orderUserId,
+    addressId: addressIdResult.id,
+    bodyAddress: body.shippingAddress,
+  });
+  if ("error" in addressResult) {
+    return res
+      .status(addressResult.status || 400)
+      .json({ success: false, message: addressResult.error });
+  }
+  const address = addressResult.address;
 
   const customer = await resolveCustomer({
     orderUserId,
@@ -1086,6 +1256,9 @@ router.post("/", optionalAuth, async (req: Request, res: Response) => {
       paymentProvider: resolvedPaymentProvider,
     };
     if (address) extraOrderFields.shippingAddress = address;
+    if ("addressId" in addressResult && addressResult.addressId) {
+      extraOrderFields.shippingAddressId = addressResult.addressId;
+    }
     if (idem.key) {
       extraOrderFields.idempotencyKey = idem.key;
       extraOrderFields.idempotencyOwner = idempotencyOwner(orderUserId, customer.customerEmail);
@@ -1141,10 +1314,15 @@ router.post("/checkout", authRequired, async (req: Request, res: Response) => {
     req.body && typeof req.body === "object" && !Array.isArray(req.body)
       ? (req.body as Record<string, unknown>)
       : {};
-  const shippingAddress = body.shippingAddress;
-  const addr = validateShippingAddress(shippingAddress);
-  if ("error" in addr) {
-    return res.status(400).json({ success: false, message: addr.error });
+  const addressIdResult = extractShippingAddressId(body);
+  if ("error" in addressIdResult) {
+    return res.status(400).json({ success: false, message: addressIdResult.error });
+  }
+  if (!addressIdResult.id && body.shippingAddress === undefined) {
+    return res.status(400).json({
+      success: false,
+      message: "A shippingAddress or shippingAddressId is required",
+    });
   }
 
   const extracted = extractCouponCode(req);
@@ -1188,6 +1366,17 @@ router.post("/checkout", authRequired, async (req: Request, res: Response) => {
       return replayResponse(res, replay);
     }
 
+    const addressResult = await resolveOrderAddress({
+      userId: tokenUserId,
+      addressId: addressIdResult.id,
+      bodyAddress: body.shippingAddress,
+    });
+    if ("error" in addressResult) {
+      return res
+        .status(addressResult.status || 400)
+        .json({ success: false, message: addressResult.error });
+    }
+
     const cart = (await Cart.findOne({ user: tokenUserId as never })) as
       | { _id: unknown; items: Array<{ productId: unknown; qty: number; size?: string }> }
       | null;
@@ -1221,7 +1410,7 @@ router.post("/checkout", authRequired, async (req: Request, res: Response) => {
 
     const customer = await resolveCustomer({
       orderUserId: tokenUserId,
-      address: addr.values,
+      address: addressResult.address,
       bodyEmail: body.customerEmail,
     });
     if ("error" in customer) {
@@ -1231,7 +1420,7 @@ router.post("/checkout", authRequired, async (req: Request, res: Response) => {
     }
 
     const extraOrderFields: Record<string, unknown> = {
-      shippingAddress: addr.values,
+      shippingAddress: addressResult.address,
       customerName: customer.customerName,
       customerEmail: customer.customerEmail,
       customerPhone: customer.customerPhone,
@@ -1239,6 +1428,9 @@ router.post("/checkout", authRequired, async (req: Request, res: Response) => {
       paymentStatus: "pending",
       paymentProvider: resolvedPaymentProviderCheckout,
     };
+    if ("addressId" in addressResult && addressResult.addressId) {
+      extraOrderFields.shippingAddressId = addressResult.addressId;
+    }
     if (idem.key) {
       extraOrderFields.idempotencyKey = idem.key;
       extraOrderFields.idempotencyOwner = idempotencyOwner(tokenUserId, customer.customerEmail);

@@ -85,6 +85,45 @@ function normalizeEmail(email: unknown): string {
   return String(email).toLowerCase().trim();
 }
 
+const PHONE_PATTERN = /^[+]?[0-9()\- ]{6,20}$/;
+
+function validatePhone(value: unknown): { phone?: string; error?: string } {
+  if (value === undefined || value === null || value === "") {
+    return { phone: "" };
+  }
+  if (typeof value !== "string") {
+    return { error: "phone must be a string" };
+  }
+  const phone = value.trim();
+  if (phone === "") return { phone: "" };
+  if (phone.length > 20) {
+    return { error: "Phone number must be at most 20 characters" };
+  }
+  if (!PHONE_PATTERN.test(phone)) {
+    return { error: "Please enter a valid phone number" };
+  }
+  return { phone };
+}
+
+function safeUser(user: unknown): Record<string, unknown> {
+  const u = user as {
+    _id: unknown;
+    name: unknown;
+    email: unknown;
+    phone?: unknown;
+    isEmailVerified?: boolean;
+    createdAt?: unknown;
+  };
+  return {
+    id: u._id,
+    name: u.name,
+    email: u.email,
+    phone: u.phone || "",
+    isEmailVerified: !!u.isEmailVerified,
+    createdAt: u.createdAt,
+  };
+}
+
 // POST /api/auth/register
 router.post("/register", registerLimiter, async (req: Request, res: Response) => {
   const cfg = getJwtConfig();
@@ -440,6 +479,116 @@ router.get("/me", authRequired, async (req: Request, res: Response) => {
     });
   } catch {
     return res.status(500).json({ success: false, message: "Failed to fetch profile" });
+  }
+});
+
+// PUT /api/auth/profile — update the authenticated customer's own profile.
+// Changing the email address re-verifies it through the existing
+// single-use email verification flow; the current session stays valid.
+router.put("/profile", authRequired, async (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const { name, email, phone } = body;
+
+  if (typeof name !== "string" || name.trim().length < 2 || name.trim().length > 100) {
+    return res.status(400).json({
+      success: false,
+      message: "Name must be between 2 and 100 characters",
+    });
+  }
+  if (!isValidEmail(email)) {
+    return res.status(400).json({
+      success: false,
+      message: "A valid email address is required",
+    });
+  }
+  const phoneResult = validatePhone(phone);
+  if (phoneResult.error) {
+    return res.status(400).json({ success: false, message: phoneResult.error });
+  }
+
+  const normalizedEmail = normalizeEmail(email);
+  try {
+    const user = await User.findById(req.user!.sub).select(
+      "+isEmailVerified +emailVerificationHash +emailVerificationExpires +emailVerificationSentAt"
+    );
+    if (!user) {
+      return res.status(404).json({ success: false, message: "User not found" });
+    }
+    const u = user as {
+      _id: unknown;
+      name: string;
+      email?: string;
+      phone?: string;
+      isEmailVerified?: boolean;
+      emailVerificationHash: unknown;
+      emailVerificationExpires: unknown;
+      emailVerificationSentAt: unknown;
+      save: () => Promise<unknown>;
+    };
+
+    if (normalizedEmail !== u.email) {
+      const existing = await User.findOne({
+        email: normalizedEmail,
+        _id: mongoose.trusted({ $ne: u._id }),
+      }).select("_id");
+      if (existing) {
+        return res.status(409).json({
+          success: false,
+          message: "Email already registered",
+        });
+      }
+    }
+
+    u.name = name.trim();
+    // Normalise an empty phone to undefined so the partial unique index on
+    // `phone` never treats every profile without a number as a duplicate.
+    u.phone = phoneResult.phone ? phoneResult.phone : undefined;
+
+    let emailVerificationRequired = false;
+    let emailSent = false;
+    if (normalizedEmail !== u.email) {
+      u.email = normalizedEmail;
+      u.isEmailVerified = false;
+      const rawToken = generateVerificationToken();
+      u.emailVerificationHash = hashVerificationToken(rawToken);
+      u.emailVerificationExpires = new Date(Date.now() + EMAIL_TOKEN_TTL_MS);
+      u.emailVerificationSentAt = new Date();
+      emailVerificationRequired = true;
+      await u.save();
+
+      if (isEmailConfigured()) {
+        try {
+          await sendVerificationEmail({
+            to: normalizedEmail,
+            name: u.name,
+            rawToken,
+          });
+          emailSent = true;
+        } catch {
+          emailSent = false;
+        }
+      }
+    } else {
+      await u.save();
+    }
+
+    return res.json({
+      success: true,
+      data: safeUser(u),
+      emailVerificationRequired,
+      emailSent,
+      message: emailVerificationRequired
+        ? emailSent
+          ? "Profile updated. Please check your new email address to verify it."
+          : "Profile updated. Email delivery is not configured yet, so verification is pending."
+        : "Profile updated.",
+    });
+  } catch (err) {
+    const code = (err as { code?: number })?.code;
+    if (code === 11000) {
+      return res.status(409).json({ success: false, message: "Email already registered" });
+    }
+    return res.status(500).json({ success: false, message: "Failed to update profile" });
   }
 });
 

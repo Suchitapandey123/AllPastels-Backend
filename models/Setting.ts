@@ -34,6 +34,16 @@ const settingSchema = new mongoose.Schema(
         max: 100,
       },
     },
+    inventory: {
+      // Products with 1..(threshold - 1) units are shown as low stock in the
+      // admin panel. Zero-stock products are always reported separately.
+      lowStockThreshold: {
+        type: Number,
+        default: 10,
+        min: 0,
+        max: 100000,
+      },
+    },
   },
   { timestamps: true }
 );

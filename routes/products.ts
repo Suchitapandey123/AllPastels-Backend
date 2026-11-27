@@ -2,8 +2,10 @@ import { Router } from "express";
 import type { Request, Response } from "express";
 import mongoose from "mongoose";
 import Product = require("../models/Product");
+import StockMovement = require("../models/StockMovement");
 import { requireAdmin } from "../middleware/auth";
 import { getEnv } from "../config/env";
+import { normalizeSku } from "../utils/sku";
 
 const router = Router();
 
@@ -11,6 +13,7 @@ const router = Router();
 // typos and field-injection attempts surface as explicit 400s instead of
 // silently changing nothing.
 const WRITABLE_FIELDS: readonly string[] = [
+  "sku",
   "name",
   "description",
   "price",
@@ -174,6 +177,10 @@ const validateMetaDescription = validateMetaString(META_DESCRIPTION_MAX);
 const validateMetaKeywords = validateMetaString(META_KEYWORDS_MAX);
 const validateImageAlt = validateMetaString(IMAGE_ALT_MAX);
 
+function validateSku(value: unknown): string | null {
+  return normalizeSku(value);
+}
+
 // Validates a writable product payload. For create, name/price/category are
 // required and stock defaults to 0. For update, only fields present in the
 // body are validated and applied.
@@ -215,6 +222,7 @@ function validateProductFields(
   }
 
   const validations: Record<string, (v: unknown) => unknown> = {
+    sku: validateSku,
     name: validateName,
     description: validateDescription,
     price: validatePrice,
@@ -230,6 +238,11 @@ function validateProductFields(
   };
   for (const field of Object.keys(validations)) {
     if (obj[field] === undefined) continue;
+    // A blank SKU means "auto-generate" on create and "leave unchanged" on
+    // update; the model supplies a stable value derived from the id.
+    if (field === "sku" && typeof obj[field] === "string" && obj[field].trim() === "") {
+      continue;
+    }
     const parsed = validations[field]!(obj[field]);
     if (parsed === null) {
       return { success: false, message: `Invalid ${field}` };
@@ -244,6 +257,38 @@ function validateProductFields(
   }
 
   return { success: true, values };
+}
+
+function readStock(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? Math.floor(value)
+    : 0;
+}
+
+async function isSkuInUse(sku: string, excludeId?: string): Promise<boolean> {
+  const filter: Record<string, unknown> = { sku };
+  if (excludeId) filter._id = mongoose.trusted({ $ne: excludeId });
+  return Boolean(await Product.exists(filter));
+}
+
+async function recordStockMovement(fields: {
+  product: string;
+  type: "initial" | "product_update";
+  mode: "set";
+  quantity: number;
+  delta: number;
+  previousStock: number;
+  newStock: number;
+  reason: string;
+  by: string | null;
+}): Promise<void> {
+  try {
+    await StockMovement.create(fields);
+  } catch {
+    // Stock itself is already saved; a missing audit row must not fail the
+    // admin's product edit.
+    void 0;
+  }
 }
 
 // GET /api/products — public, active products only
@@ -296,7 +341,28 @@ router.post("/", requireAdmin, async (req: Request, res: Response) => {
     return res.status(400).json({ success: false, message: result.message });
   }
   try {
+    if (typeof result.values.sku === "string" && (await isSkuInUse(result.values.sku))) {
+      return res.status(409).json({ success: false, message: "SKU is already in use" });
+    }
     const product = await Product.create(result.values as unknown as Record<string, unknown>);
+    const created = product as unknown as {
+      _id: unknown;
+      stock?: unknown;
+    };
+    const initialStock = readStock(created.stock);
+    if (initialStock > 0) {
+      await recordStockMovement({
+        product: String(created._id),
+        type: "initial",
+        mode: "set",
+        quantity: initialStock,
+        delta: initialStock,
+        previousStock: 0,
+        newStock: initialStock,
+        reason: "Initial stock",
+        by: req.user?.sub ?? null,
+      });
+    }
     return res.status(201).json({ success: true, data: product });
   } catch (err) {
     if (
@@ -306,6 +372,9 @@ router.post("/", requireAdmin, async (req: Request, res: Response) => {
       (err as { name?: unknown }).name === "ValidationError"
     ) {
       return res.status(400).json({ success: false, message: "Invalid request data" });
+    }
+    if (err !== null && typeof err === "object" && (err as { code?: unknown }).code === 11000) {
+      return res.status(409).json({ success: false, message: "SKU is already in use" });
     }
     return res.status(500).json({
       success: false,
@@ -331,7 +400,19 @@ router.put("/:id", requireAdmin, async (req: Request, res: Response) => {
       message: "At least one updatable field is required",
     });
   }
+  const nextStock =
+    typeof result.values.stock === "number" ? result.values.stock : null;
   try {
+    if (
+      typeof result.values.sku === "string" &&
+      (await isSkuInUse(result.values.sku, id))
+    ) {
+      return res.status(409).json({ success: false, message: "SKU is already in use" });
+    }
+    const previous =
+      nextStock !== null
+        ? await Product.findById(id).select("stock")
+        : null;
     const product = await Product.findByIdAndUpdate(
       id,
       { $set: result.values },
@@ -339,6 +420,23 @@ router.put("/:id", requireAdmin, async (req: Request, res: Response) => {
     );
     if (!product) {
       return res.status(404).json({ success: false, message: "Product not found" });
+    }
+    if (nextStock !== null) {
+      const previousStock = readStock((previous as { stock?: unknown } | null)?.stock);
+      const newStock = readStock((product as { stock?: unknown }).stock);
+      if (newStock !== previousStock) {
+        await recordStockMovement({
+          product: String(product._id),
+          type: "product_update",
+          mode: "set",
+          quantity: newStock,
+          delta: newStock - previousStock,
+          previousStock,
+          newStock,
+          reason: "Stock updated from the product form",
+          by: req.user?.sub ?? null,
+        });
+      }
     }
     return res.json({ success: true, data: product });
   } catch (err) {
@@ -349,6 +447,9 @@ router.put("/:id", requireAdmin, async (req: Request, res: Response) => {
       (err as { name?: unknown }).name === "ValidationError"
     ) {
       return res.status(400).json({ success: false, message: "Invalid request data" });
+    }
+    if (err !== null && typeof err === "object" && (err as { code?: unknown }).code === 11000) {
+      return res.status(409).json({ success: false, message: "SKU is already in use" });
     }
     return res.status(500).json({
       success: false,

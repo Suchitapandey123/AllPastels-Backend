@@ -1,7 +1,22 @@
 import mongoose from "mongoose";
+import { generateSku, SKU_MAX_LENGTH } from "../utils/sku";
 
 const productSchema = new mongoose.Schema(
   {
+    // Stable stock-keeping unit. Generated from the document id when a product
+    // is created without one; unique per catalog entry. Sparse so legacy
+    // documents saved before this field existed stay valid.
+    sku: {
+      type: String,
+      trim: true,
+      uppercase: true,
+      maxlength: SKU_MAX_LENGTH,
+      unique: true,
+      sparse: true,
+      default: function (this: { _id?: unknown }) {
+        return generateSku(this?._id);
+      },
+    },
     name: {
       type: String,
       required: true,
@@ -63,6 +78,20 @@ const productSchema = new mongoose.Schema(
     isActive: {
       type: Boolean,
       default: true,
+    },
+    // Denormalised review aggregate maintained by routes/reviews.js. Reads
+    // (product lists, cards, SEO JSON-LD) stay O(1) instead of aggregating on
+    // every request. rating is rounded to one decimal for display.
+    rating: {
+      type: Number,
+      default: 0,
+      min: 0,
+      max: 5,
+    },
+    reviewCount: {
+      type: Number,
+      default: 0,
+      min: 0,
     },
   },
   { timestamps: true }

@@ -147,6 +147,14 @@ const orderSchema = new mongoose.Schema(
     shippingAddress: {
       type: shippingAddressSchema,
     },
+    // Optional pointer to the address-book entry chosen at checkout. The
+    // displayed order address remains the immutable snapshot above; this
+    // reference is only used to prevent deleting an address in active use.
+    shippingAddressId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Address",
+      default: null,
+    },
     // Contact snapshot. For signed-in customers the registered email/name is
     // copied here at order time; for guests it comes from checkout.
     customerName: {

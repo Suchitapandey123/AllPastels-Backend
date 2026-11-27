@@ -12,8 +12,14 @@ const userSchema = new mongoose.Schema(
       lowercase: true,
       trim: true,
     },
+    // Optional contact number shown on the customer profile. Kept separate
+    // from the order's shipping-address phone snapshot, which is immutable.
+    // Default stays undefined (not "") so the partial unique index only
+    // applies to accounts that actually supply a phone number.
     phone: {
       type: String,
+      trim: true,
+      maxlength: 20,
       default: undefined,
     },
     passwordHash: {
