@@ -75,6 +75,21 @@ const productSchema = new mongoose.Schema(
       type: [String],
       default: [],
     },
+    // Slugs of the collections this product belongs to. Membership lives on
+    // the product so one product can sit in any number of collections; the
+    // Collection model only stores the collection's own metadata. Legacy
+    // products saved before this field existed read back as [].
+    collections: {
+      type: [
+        {
+          type: String,
+          trim: true,
+          lowercase: true,
+          maxlength: 120,
+        },
+      ],
+      default: [],
+    },
     isActive: {
       type: Boolean,
       default: true,
@@ -96,6 +111,9 @@ const productSchema = new mongoose.Schema(
   },
   { timestamps: true }
 );
+
+// Collection detail queries filter active products by a membership slug.
+productSchema.index({ collections: 1, isActive: 1 });
 
 const Product = mongoose.model("Product", productSchema);
 

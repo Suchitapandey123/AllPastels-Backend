@@ -21,6 +21,7 @@ const WRITABLE_FIELDS: readonly string[] = [
   "images",
   "stock",
   "sizes",
+  "collections",
   "isActive",
   "metaTitle",
   "metaDescription",
@@ -35,6 +36,9 @@ const PRICE_MAX = 10000000;
 const STOCK_MAX = 10000000;
 const SIZE_MAX = 30;
 const SIZE_COUNT_MAX = 20;
+const COLLECTION_SLUG_MAX = 120;
+const COLLECTIONS_COUNT_MAX = 50;
+const COLLECTION_SLUG_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const IMAGES_COUNT_MAX = 10;
 const IMAGE_URL_MAX = 2048;
 const META_TITLE_MAX = 200;
@@ -143,6 +147,36 @@ function validateSizes(value: unknown): string[] | null {
   return sizes;
 }
 
+// Collection membership: a product may belong to several collections. Slugs
+// are normalised to the same lowercase, hyphenated shape used by the
+// Collection model; duplicates are collapsed. Unknown slugs are accepted so a
+// product can be tagged before the collection document is created.
+function validateCollections(value: unknown): string[] | null {
+  if (!Array.isArray(value) || value.length > COLLECTIONS_COUNT_MAX) {
+    return null;
+  }
+  const seen = new Set<string>();
+  const collections: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string") {
+      return null;
+    }
+    const slug = item.trim().toLowerCase();
+    if (
+      slug.length === 0 ||
+      slug.length > COLLECTION_SLUG_MAX ||
+      !COLLECTION_SLUG_PATTERN.test(slug)
+    ) {
+      return null;
+    }
+    if (!seen.has(slug)) {
+      seen.add(slug);
+      collections.push(slug);
+    }
+  }
+  return collections;
+}
+
 function validateImages(value: unknown): string[] | null {
   if (!Array.isArray(value) || value.length > IMAGES_COUNT_MAX) {
     return null;
@@ -229,6 +263,7 @@ function validateProductFields(
     category: validateCategory,
     stock: validateStock,
     sizes: validateSizes,
+    collections: validateCollections,
     images: validateImages,
     isActive: validateIsActive,
     metaTitle: validateMetaTitle,
@@ -291,10 +326,23 @@ async function recordStockMovement(fields: {
   }
 }
 
-// GET /api/products — public, active products only
+// GET /api/products — public, active products only.
+// Optional ?collection=<slug> narrows the list to one collection's members.
 router.get("/", async (req: Request, res: Response) => {
+  const filter: Record<string, unknown> = { isActive: true };
+  const rawCollection = req.query.collection;
+  if (rawCollection !== undefined) {
+    if (typeof rawCollection !== "string") {
+      return res.status(400).json({ success: false, message: "Invalid collection" });
+    }
+    const collection = rawCollection.trim().toLowerCase();
+    if (!COLLECTION_SLUG_PATTERN.test(collection) || collection.length > COLLECTION_SLUG_MAX) {
+      return res.status(400).json({ success: false, message: "Invalid collection" });
+    }
+    filter.collections = collection;
+  }
   try {
-    const products = await Product.find({ isActive: true }).sort({ createdAt: -1 });
+    const products = await Product.find(filter).sort({ createdAt: -1 });
     return res.json({
       success: true,
       count: products.length,
