@@ -22,6 +22,7 @@ import settingRoutes = require("./routes/settings");
 import uploadRoutes = require("./routes/uploads");
 import contactRoutes = require("./routes/contact");
 import paymentRoutes = require("./routes/payments");
+import healthRoutes = require("./routes/health");
 import { notFoundHandler, errorHandler } from "./middleware/errors";
 
 mongoose.set("sanitizeFilter", true);
@@ -94,12 +95,7 @@ app.get("/", (req, res) => {
   });
 });
 
-app.get("/api/health", (req, res) => {
-  res.json({
-    success: true,
-    message: "API is healthy",
-  });
-});
+app.use("/api/health", healthRoutes);
 
 app.use("/api/auth", authRoutes);
 app.use("/api/auth", authGoogleRoutes);
